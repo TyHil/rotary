@@ -16,4 +16,3 @@ function rotary() {
 		systemctl status rotary "$@"
 	fi
 }
-
