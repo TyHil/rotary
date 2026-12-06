@@ -15,8 +15,8 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.base import BaseTrigger
 from apscheduler.triggers.cron import CronTrigger
 
-import alarms  # defines times
-import config  # defines smartThingsToken
+import alarms  # defines ALARM_TIMES
+import config  # defines HOME_ASSISTANT_URL and HOME_ASSISTANT_TOKEN
 
 # GPIO
 
@@ -120,7 +120,7 @@ async def readInput(queue: asyncio.Queue):
 # Router
 
 # number -> indexes into outQueues (see rotary() for the order)
-# 0: SmartThings, 1: Arduino, 2: alarm toggle, 3: restart
+# 0: Home Assistant, 1: Arduino, 2: alarm toggle, 3: restart
 ROUTES = {
     1: [0],
     2: [0],
@@ -145,99 +145,64 @@ async def routeNumbers(inQueue: asyncio.Queue, outQueues: list[asyncio.Queue]):
         inQueue.task_done()
 
 
-# SmartThings Consumer
+# Home Assistant Consumer
 
-url = "https://api.smartthings.com"
 
-# SmartThings label -> (device group, command)
-DEVICE_LABELS = {
-    "LED Strip On": ("ledStrip", "on"),
-    "LED Strip Off": ("ledStrip", "off"),
-    "LED Strip Toggle": ("ledStrip", "toggle"),
-    "Bedside Lamp On": ("bedsideLamp", "on"),
-    "Bedside Lamp Off": ("bedsideLamp", "off"),
-    "Bedside Lamp Toggle": ("bedsideLamp", "toggle"),
-    "All On": ("all", "on"),
-    "All Off": ("all", "off"),
+headers = {
+    "Authorization": "Bearer " + config.HOME_ASSISTANT_TOKEN,
+    "Content-Type": "application/json",
 }
 
-
-def fetchDevices(session: requests.Session):
-    response = session.get(url + "/devices", timeout=10)
-    response.raise_for_status()
-    devices = {}
-    for device in response.json()["items"]:  # categorize devices
-        entry = DEVICE_LABELS.get(device.get("label"))
-        if entry is not None:
-            group, command = entry
-            devices.setdefault(group, {})[command] = device["deviceId"]
-    return devices
+BEDSIDE_LAMP = "switch.bedroom_bedside_lamp_switch"
+LED_STRIP = "switch.bedroom_led_strip_switch"
 
 
-def pressSwitch(session: requests.Session, deviceId: str):
+def pressSwitch(session: requests.Session, action: str, devices: list[str]):
     try:
         response = session.post(
-            url + "/devices/" + deviceId + "/commands",
-            json={"commands": [{"component": "main", "capability": "switch", "command": "on"}]},
+            config.HOME_ASSISTANT_URL + "/api/services/switch/" + action,
+            headers=headers,
+            json={"entity_id": devices},
             timeout=10,
         )
         response.raise_for_status()
     except requests.RequestException as error:
-        print("SmartThings request failed: " + str(error), flush=True)
+        print("Home Assistant request failed: " + str(error), flush=True)
 
 
-# Change any SmartThings toggle
-async def smartThings(queue: asyncio.Queue):
-    # setup
+# Change any Home Assistant toggle
+async def homeAssistant(queue: asyncio.Queue):
     session = requests.Session()
-    session.headers["Authorization"] = "Bearer " + config.smartThingsToken
-
-    delay = 2
-    while True:  # retry with backoff
+    while True:
+        action, devices = await queue.get()
         try:
-            devices = await asyncio.to_thread(fetchDevices, session)
-            break
-        except requests.RequestException as error:
-            print(
-                "SmartThings setup failed, retrying in " + str(delay) + "s: " + str(error),
-                flush=True,
-            )
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 60)
-
-    while True:  # consumer
-        device, command = await queue.get()
-        try:
-            if device in devices and command in devices[device]:
-                await asyncio.to_thread(pressSwitch, session, devices[device][command])
-            else:
-                print("Invalid device/command: " + device + " " + command, flush=True)
+            await asyncio.to_thread(pressSwitch, session, action, devices)
         finally:
             queue.task_done()
 
 
 # Mini router to make toggling separate
-# number -> (device, command, whether it should cancel a running alarm)
-SMARTTHINGS_ACTIONS = {
-    1: ("all", "on", True),
-    2: ("all", "off", True),
-    3: ("bedsideLamp", "toggle", False),
-    4: ("ledStrip", "toggle", True),
-    7: ("bedsideLamp", "off", True),
+# number -> (action, devices, whether it should cancel a running alarm)
+HOME_ASSISTANT_COMMANDS = {
+    1: ("turn_on", [BEDSIDE_LAMP, LED_STRIP], True),
+    2: ("turn_off", [BEDSIDE_LAMP, LED_STRIP], True),
+    3: ("toggle", [BEDSIDE_LAMP], False),
+    4: ("toggle", [LED_STRIP], True),
+    7: ("turn_off", [BEDSIDE_LAMP], True),
 }
 
 
-async def smartThingsRouter(inQueue: asyncio.Queue, outQueue: asyncio.Queue):
+async def homeAssistantRouter(inQueue: asyncio.Queue, outQueue: asyncio.Queue):
     while True:
         number = await inQueue.get()
-        action = SMARTTHINGS_ACTIONS.get(number)
-        if action is None:
-            print("No SmartThings action for " + str(number), flush=True)
+        command = HOME_ASSISTANT_COMMANDS.get(number)
+        if command is None:
+            print("No Home Assistant action for " + str(number), flush=True)
         else:
-            device, command, stopsAlarm = action
+            action, devices, stopsAlarm = command
             if stopsAlarm:
                 alarmStopEarly.set()
-            await outQueue.put([device, command])
+            await outQueue.put([action, devices])
         inQueue.task_done()
 
 
@@ -370,14 +335,14 @@ async def sleepUnlessStopped(seconds):
         return False
 
 
-async def alarm(smartThingsQueue: asyncio.Queue):
+async def alarm(homeAssistantQueue: asyncio.Queue):
     global alarmState
     if alarmState == AlarmState.skip:
         alarmState = AlarmState.on
     elif alarmState == AlarmState.on:
         alarmStopEarly.clear()
-        await smartThingsQueue.put(["ledStrip", "on"])
-        await smartThingsQueue.join()
+        await homeAssistantQueue.put(["turn_on", [LED_STRIP]])
+        await homeAssistantQueue.join()
         if await sleepUnlessStopped(10):
             return
         await sendToArduinoAsync(0, 17, 0)
@@ -386,7 +351,7 @@ async def alarm(smartThingsQueue: asyncio.Queue):
                 return
             await sendToArduinoAsync(0, brightness, 0)
         if not alarmStopEarly.is_set():
-            await smartThingsQueue.put(["bedsideLamp", "on"])
+            await homeAssistantQueue.put(["turn_on", [BEDSIDE_LAMP]])
 
 
 # Restart Consumer
@@ -407,9 +372,9 @@ async def restart(queue: asyncio.Queue):
 # Asyncio Producer, Router, and Consumer Setup
 
 
-async def rotary(smartThingsQueue: asyncio.Queue):
+async def rotary(homeAssistantQueue: asyncio.Queue):
     numberQueue = asyncio.Queue()
-    smartThingsRouterQueue, arduinoQueue, alarmToggleQueue, restartQueue = (
+    homeAssistantRouterQueue, arduinoQueue, alarmToggleQueue, restartQueue = (
         asyncio.Queue(),
         asyncio.Queue(),
         asyncio.Queue(),
@@ -422,13 +387,14 @@ async def rotary(smartThingsQueue: asyncio.Queue):
     routers = [
         asyncio.create_task(
             routeNumbers(
-                numberQueue, [smartThingsRouterQueue, arduinoQueue, alarmToggleQueue, restartQueue]
+                numberQueue,
+                [homeAssistantRouterQueue, arduinoQueue, alarmToggleQueue, restartQueue],
             )
         ),
-        asyncio.create_task(smartThingsRouter(smartThingsRouterQueue, smartThingsQueue)),
+        asyncio.create_task(homeAssistantRouter(homeAssistantRouterQueue, homeAssistantQueue)),
     ]
     consumers = [
-        asyncio.create_task(smartThings(smartThingsQueue)),
+        asyncio.create_task(homeAssistant(homeAssistantQueue)),
         asyncio.create_task(arduino(arduinoQueue)),
         asyncio.create_task(alarmToggle(alarmToggleQueue)),
         asyncio.create_task(restart(restartQueue)),
@@ -452,10 +418,10 @@ class EarlierTrigger(BaseTrigger):
         return None if fireTime is None else fireTime - self.offset
 
 
-async def alarmSchedule(smartThingsQueue: asyncio.Queue):
+async def alarmSchedule(homeAssistantQueue: asyncio.Queue):
     startEarly = timedelta(minutes=30, seconds=10)
     scheduler = AsyncIOScheduler()
-    for entry in alarms.times:
+    for entry in alarms.TIMES:
         scheduler.add_job(
             alarm,
             EarlierTrigger(
@@ -467,7 +433,7 @@ async def alarmSchedule(smartThingsQueue: asyncio.Queue):
                 ),
                 startEarly,
             ),
-            args=[smartThingsQueue],
+            args=[homeAssistantQueue],
             misfire_grace_time=300,  # allow running up to 5 mins late
         )
     scheduler.start()
@@ -481,9 +447,9 @@ async def alarmSchedule(smartThingsQueue: asyncio.Queue):
 
 
 async def main():
-    smartThingsQueue = asyncio.Queue()
+    homeAssistantQueue = asyncio.Queue()
     try:
-        await asyncio.gather(rotary(smartThingsQueue), alarmSchedule(smartThingsQueue))
+        await asyncio.gather(rotary(homeAssistantQueue), alarmSchedule(homeAssistantQueue))
     except asyncio.CancelledError:
         pass
 

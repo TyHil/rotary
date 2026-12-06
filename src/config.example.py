@@ -1,1 +1,2 @@
-smartThingsToken = ""
+HOME_ASSISTANT_URL = ""
+HOME_ASSISTANT_TOKEN = ""
