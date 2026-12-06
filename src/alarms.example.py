@@ -1,4 +1,4 @@
-times = [
+TIMES = [
     {
         "day": "mon",
         "hour": 9,
