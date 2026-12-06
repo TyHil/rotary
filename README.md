@@ -1,9 +1,6 @@
 # Rotary
 
-Specialized Python program run on my Raspberry Pi that interfaces with a rotary phone dial to control my bedside lamp and LED Strip. The lights are plugged into smart plugs which allows them to be controlled via Samsung's SmartThings API. The LED strip runs on an Arduino (code [here](https://github.com/TyHil/led-strip-effects-and-game/)) which allows it to be controlled over serial to change mode and act as a light alarm.
-
-> [!IMPORTANT]
-> This project requires a SmartThings Personal Access Token (PAT) generated before December 30th 2024. Otherwise, the token will need to be changed every 24 hours.
+Specialized Python program run on my Raspberry Pi that interfaces with a rotary phone dial to control my bedside lamp and LED Strip. The lights are plugged into smart plugs which allows them to be controlled via Home Assistant's API. The LED strip runs on an Arduino (code [here](https://github.com/TyHil/led-strip-effects-and-game/)) which allows it to be controlled over serial to change mode and act as a light alarm.
 
 <img alt="The device on the wall" src="Photos/20250131_221023.jpg" width="500"/>
 
@@ -21,7 +18,7 @@ pip install -r requirements.txt
 
 2. Ensure the Serial interface is enabled by running `sudo raspi-config` and navigating to "Interface Options" then "Serial" and choosing "No" to the login shell over serial and "Yes" to enable the serial hardware.
 
-3. Run `cp src/config.example.py src/config.py` and add your SmartThings token to the new file.
+3. Run `cp src/config.example.py src/config.py` and add your Home Assistant URL and token to the new file.
 
 4. Run `cp src/alarms.example.py src/alarms.py` and add your alarm times to the new file.
 
